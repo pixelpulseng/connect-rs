@@ -273,6 +273,9 @@ fn rest_output(dev: &mut StreamingDevice, chan: usize, req: &RestRequest) -> Opt
 }
 
 fn rest_output_post(dev: &mut StreamingDevice, chan: usize, postdata: &str) -> Result<()> {
+    if !dev.channels[chan].has_output() {
+        return Err(Error("Channel has no output".into()));
+    }
     let source = if postdata.starts_with('{') {
         let n: Value =
             serde_json::from_str(postdata).map_err(|e| Error(format!("JSON parse error: {e}")))?;

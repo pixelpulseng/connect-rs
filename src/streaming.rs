@@ -93,6 +93,12 @@ impl Channel {
         }
     }
 
+    /// Whether any stream can be sourced; measure-only inputs (every
+    /// `output_mode` 0, e.g. CEE v2b2 channel B) have no output.
+    pub fn has_output(&self) -> bool {
+        self.streams.iter().any(|s| s.output_mode != 0)
+    }
+
     pub fn stream_by_id(&self, id: &str) -> Option<usize> {
         self.streams.iter().position(|s| s.id == id)
     }
@@ -602,6 +608,9 @@ impl StreamingDevice {
                 let chan = self
                     .channel_by_id(&json_string_prop(n, "channel")?)
                     .ok_or_else(|| Error::new("Channel not found"))?;
+                if !self.channels[chan].has_output() {
+                    return Err(Error::new("Channel has no output"));
+                }
                 let source = make_source(n)?;
                 self.set_output(chan, source);
             }

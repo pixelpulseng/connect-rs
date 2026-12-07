@@ -24,6 +24,8 @@ const TIMER_CLOCK: f64 = 4e6; // 4 MHz
 const DEFAULT_SAMPLE_TIME: f64 = 1.0 / 10000.0;
 const CURRENT_GAIN_SCALE: f64 = 100000.0;
 const DEFAULT_CURRENT_GAIN: u32 = (45.0 * 0.07 * 100000.0) as u32;
+/// CEE v2b2: 0.07 ohm sense resistor into an MCP6N11 at G = 1 + 100k/1k.
+const V2_DEFAULT_CURRENT_GAIN: u32 = (101.0 * 0.07 * 100000.0) as u32;
 
 const V_MIN: f32 = 0.0;
 const V_MAX: f32 = 5.0;
@@ -134,6 +136,15 @@ pub struct CeeBackend {
     pub xmega_per: u32,
     pub packets_per_transfer: usize,
     pub first_packet: bool,
+    /// CEE v2 hardware: one SMU (channel A); channel B is a measure-only
+    /// voltage input with no output stage or current sense.
+    pub v2: bool,
+}
+
+/// v2 boards report hardware versions like "v2b2" (v1 reports "1.0").
+pub fn is_v2_hardware(hw_version: &str) -> bool {
+    let hw = hw_version.trim_end_matches('\0');
+    hw.starts_with("v2") || hw.starts_with("2.")
 }
 
 fn be(dev: &StreamingDevice) -> &CeeBackend {
@@ -213,7 +224,15 @@ pub fn create(handle: UsbHandle, serial: String) -> std::result::Result<DevicePt
         format!("{fw}/{git_version}")
     };
 
-    eprintln!("    Hardware: {hw_version}");
+    let v2 = is_v2_hardware(&hw_version);
+    eprintln!(
+        "    Hardware: {hw_version}{}",
+        if v2 {
+            " (v2: single SMU, channel B measure-only)"
+        } else {
+            ""
+        }
+    );
     eprintln!("    Firmware version: {fw} ({git_version})");
 
     // Reset the state
@@ -243,11 +262,16 @@ pub fn create(handle: UsbHandle, serial: String) -> std::result::Result<DevicePt
         2000
     };
 
+    let default_gain = if v2 {
+        V2_DEFAULT_CURRENT_GAIN
+    } else {
+        DEFAULT_CURRENT_GAIN
+    };
     if cal.current_gain_a == u32::MAX {
-        cal.current_gain_a = DEFAULT_CURRENT_GAIN;
+        cal.current_gain_a = default_gain;
     }
     if cal.current_gain_b == u32::MAX {
-        cal.current_gain_b = DEFAULT_CURRENT_GAIN;
+        cal.current_gain_b = default_gain;
     }
     eprintln!(
         "    Current gain {} {}",
@@ -264,6 +288,7 @@ pub fn create(handle: UsbHandle, serial: String) -> std::result::Result<DevicePt
         xmega_per: 0,
         packets_per_transfer: 1,
         first_packet: true,
+        v2,
     };
 
     let mut dev = StreamingDevice {
@@ -321,11 +346,11 @@ pub fn configure(
     dev.capture_o = 0;
 
     let ppt = (BUFFER_TIME / (dev.sample_time * 10.0) / NTRANSFERS as f64).ceil() as usize;
-    let (gain_a, gain_b) = {
+    let (gain_a, gain_b, v2) = {
         let b = bm(dev);
         b.xmega_per = per;
         b.packets_per_transfer = ppt.max(1);
-        (b.cal.current_gain_a, b.cal.current_gain_b)
+        (b.cal.current_gain_a, b.cal.current_gain_b, b.v2)
     };
 
     eprintln!(
@@ -350,8 +375,14 @@ pub fn configure(
         let current_limit = dev.current_limit;
         for (ci, (cid, cname, igain)) in [("a", "A", gain_a), ("b", "B", gain_b)].iter().enumerate()
         {
-            let mut c = Channel::new(cid, cname);
-            c.source = Some(OutputSource::constant(0, 0.0));
+            // v2 channel B: input only, so no source and a voltage stream
+            // that cannot be sourced (output mode 0).
+            let input_only = v2 && ci == 1;
+            let mut c = Channel::new(cid, if input_only { "B (input)" } else { cname });
+            if !input_only {
+                c.source = Some(OutputSource::constant(0, 0.0));
+            }
+            let v_mode = if input_only { 0 } else { 1 };
             let (mut v, mut i) = if raw {
                 (
                     Stream::new(
@@ -360,7 +391,7 @@ pub fn configure(
                         "LSB",
                         -100.0,
                         2047.0,
-                        1,
+                        v_mode,
                         V_MAX / 2048.0,
                         1,
                     ),
@@ -387,7 +418,7 @@ pub fn configure(
                         "V",
                         V_MIN,
                         V_MAX,
-                        1,
+                        v_mode,
                         V_MAX / 2048.0,
                         1,
                     ),
@@ -412,9 +443,11 @@ pub fn configure(
                 }
             }
             v.allocate(samples);
-            i.allocate(samples);
             c.streams.push(v);
-            c.streams.push(i);
+            if !input_only {
+                i.allocate(samples);
+                c.streams.push(i);
+            }
             dev.channels.push(c);
         }
     }
@@ -626,12 +659,14 @@ fn handle_in_transfer(dev: &mut StreamingDevice, buffer: &[u8]) {
         )
     };
 
-    let gains: Vec<f64> = vec![
-        dev.channels[0].streams[0].gain as f64,
-        dev.channels[0].streams[1].gain as f64,
-        dev.channels[1].streams[0].gain as f64,
-        dev.channels[1].streams[1].gain as f64,
-    ];
+    let gain = |c: usize, s: usize| {
+        dev.channels[c]
+            .streams
+            .get(s)
+            .map_or(1.0, |st| st.gain as f64)
+    };
+    let gains = [gain(0, 0), gain(0, 1), gain(1, 0), gain(1, 1)];
+    let b_has_current = dev.channels[1].streams.len() > 1;
 
     let mut drop_broadcast = false;
 
@@ -672,7 +707,9 @@ fn handle_in_transfer(dev: &mut StreamingDevice, buffer: &[u8]) {
                 0,
                 ((cal.offset_b_v as f64 + bv as f64) * v_factor / gains[2]) as f32,
             );
-            if mode_b & 0x3 != DISABLED {
+            if !b_has_current {
+                // v2: no current stream on the measure-only channel
+            } else if mode_b & 0x3 != DISABLED {
                 dev.put(
                     1,
                     1,
@@ -721,12 +758,13 @@ fn fill_out_transfer(dev: &mut StreamingDevice) -> Vec<u8> {
     let osize = OUT_PACKET_SIZE * ppt;
     let mut buf = vec![0u8; osize];
 
-    if dev.channels.len() == 2
-        && dev.channels[0].source.is_some()
-        && dev.channels[1].source.is_some()
-    {
+    // A channel without a source (v2 channel B) is sent as DISABLED.
+    if dev.channels.len() == 2 && dev.channels[0].source.is_some() {
         let mode_a = dev.channels[0].source.as_ref().unwrap().mode as u8;
-        let mode_b = dev.channels[1].source.as_ref().unwrap().mode as u8;
+        let mode_b = dev.channels[1]
+            .source
+            .as_ref()
+            .map_or(DISABLED, |s| s.mode as u8);
         let mut o = dev.capture_o;
         for p in 0..ppt {
             let pkt = p * OUT_PACKET_SIZE;
@@ -741,8 +779,7 @@ fn fill_out_transfer(dev: &mut StreamingDevice) -> Vec<u8> {
                 let bv = dev.channels[1]
                     .source
                     .as_mut()
-                    .unwrap()
-                    .get_value(o, sample_time);
+                    .map_or(0.0, |s| s.get_value(o, sample_time));
                 let a = encode_out(raw_mode, current_limit, mode_a, av, cal.current_gain_a);
                 let b = encode_out(raw_mode, current_limit, mode_b, bv, cal.current_gain_b);
                 let s = pack_out_sample(a, b);
@@ -934,6 +971,38 @@ mod tests {
             encode_out(true, 200, SVMI, 5000.0, DEFAULT_CURRENT_GAIN),
             4095
         );
+    }
+
+    #[test]
+    fn v2_detection_and_gain() {
+        assert!(is_v2_hardware("v2b2"));
+        assert!(is_v2_hardware("v2.0b\0"));
+        assert!(is_v2_hardware("2.0"));
+        assert!(!is_v2_hardware("1.0"));
+        assert!(!is_v2_hardware(""));
+        // 0.07 ohm * (1 + 100k/1k) = 7.07 V/A
+        assert_eq!(V2_DEFAULT_CURRENT_GAIN, 707000);
+        // SIMV zero current is still mid-scale on the 2.5V DAC
+        assert_eq!(
+            encode_out(false, 200, SIMV, 0.0, V2_DEFAULT_CURRENT_GAIN),
+            2047
+        );
+        // +100 mA -> 1.25 V + 0.707 V
+        assert_eq!(
+            encode_out(false, 200, SIMV, 100.0, V2_DEFAULT_CURRENT_GAIN),
+            (4095.0 * (1.25 + 0.707) / 2.5) as u16
+        );
+    }
+
+    #[test]
+    fn measure_only_channel_has_no_output() {
+        let mut c = Channel::new("b", "B (input)");
+        c.streams
+            .push(Stream::new("v", "Voltage B", "V", 0.0, 5.0, 0, 0.0, 1));
+        assert!(!c.has_output());
+        c.streams
+            .push(Stream::new("i", "Current B", "mA", -1.0, 1.0, 2, 0.0, 2));
+        assert!(c.has_output());
     }
 
     #[test]
