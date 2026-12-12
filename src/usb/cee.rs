@@ -7,7 +7,6 @@ use crate::rest::{parse_query, RestRequest, RestResponse};
 use crate::source::OutputSource;
 use crate::streaming::{Backend, Channel, Stream, StreamingDevice};
 use nusb::transfer::{Buffer, Bulk, In, Out};
-use nusb::MaybeFuture;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 
@@ -128,8 +127,8 @@ impl CeeCal {
 pub struct CeeBackend {
     pub handle: UsbHandle,
     pub self_ref: SelfRef,
-    interface: Option<nusb::Interface>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The capture task: owns the claimed interface and both bulk loops.
+    task: Option<tokio::task::JoinHandle<()>>,
 
     pub cal: CeeCal,
     pub min_per: u32,
@@ -281,8 +280,7 @@ pub fn create(handle: UsbHandle, serial: String) -> std::result::Result<DevicePt
     let backend = CeeBackend {
         handle,
         self_ref: SelfRef::new(),
-        interface: None,
-        tasks: Vec::new(),
+        task: None,
         cal,
         min_per,
         xmega_per: 0,
@@ -520,14 +518,6 @@ pub fn on_reset_capture(dev: &mut StreamingDevice) {
 }
 
 pub fn on_start_capture(dev: &mut StreamingDevice) {
-    let interface = match be(dev).handle.device.claim_interface(0).wait() {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("CEE: could not claim interface: {e}");
-            return;
-        }
-    };
-
     let per = be(dev).xmega_per as u16;
     be(dev)
         .handle
@@ -539,57 +529,69 @@ pub fn on_start_capture(dev: &mut StreamingDevice) {
 
     let ppt = be(dev).packets_per_transfer;
     let self_ref = be(dev).self_ref.clone();
+    let usb_dev = be(dev).handle.device.clone();
+    // A pause aborts the previous capture task, but the abort only takes
+    // effect at its next await point. That task owns the claimed interface;
+    // if it is dropped after we claim again (a gain change pauses and
+    // restarts at once), the release kills our new transfers. So wait for
+    // the old task to finish before claiming.
+    let previous = bm(dev).task.take();
 
-    let ep_in = interface.endpoint::<Bulk, In>(EP_BULK_IN);
-    let ep_out = interface.endpoint::<Bulk, Out>(EP_BULK_OUT);
-    let (ep_in, ep_out) = match (ep_in, ep_out) {
-        (Ok(i), Ok(o)) => (i, o),
-        _ => {
-            eprintln!("CEE: could not open bulk endpoints");
-            return;
+    let task = tokio::spawn(async move {
+        if let Some(p) = previous {
+            let _ = p.await;
         }
-    };
-
-    let mut tasks = Vec::new();
-
-    {
-        let self_ref = self_ref.clone();
-        let isize = IN_PACKET_SIZE * ppt;
-        tasks.push(tokio::spawn(async move {
-            let mut ep = ep_in;
-            for _ in 0..NTRANSFERS {
-                let mut b = ep.allocate(isize);
-                b.set_requested_len(isize);
-                ep.submit(b);
+        let interface = match usb_dev.claim_interface(0).await {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("CEE: could not claim interface: {e}");
+                return;
             }
-            loop {
-                let c = ep.next_complete().await;
-                if c.status.is_err() {
-                    eprintln!("CEE IN transfer error: {:?}", c.status);
-                    break;
+        };
+        let ep_in = interface.endpoint::<Bulk, In>(EP_BULK_IN);
+        let ep_out = interface.endpoint::<Bulk, Out>(EP_BULK_OUT);
+        let (mut ep_in, mut ep_out) = match (ep_in, ep_out) {
+            (Ok(i), Ok(o)) => (i, o),
+            _ => {
+                eprintln!("CEE: could not open bulk endpoints");
+                return;
+            }
+        };
+
+        let in_loop = {
+            let self_ref = self_ref.clone();
+            let isize = IN_PACKET_SIZE * ppt;
+            async move {
+                for _ in 0..NTRANSFERS {
+                    let mut b = ep_in.allocate(isize);
+                    b.set_requested_len(isize);
+                    ep_in.submit(b);
                 }
-                let buffer = c.buffer;
-                let Some(dev) = self_ref.upgrade() else { break };
-                {
-                    let mut dev = dev.lock().unwrap();
-                    if let AnyDevice::Streaming(d) = &mut *dev {
-                        handle_in_transfer(d, &buffer[..]);
+                loop {
+                    let c = ep_in.next_complete().await;
+                    if c.status.is_err() {
+                        eprintln!("CEE IN transfer error: {:?}", c.status);
+                        break;
                     }
+                    let buffer = c.buffer;
+                    let Some(dev) = self_ref.upgrade() else { break };
+                    {
+                        let mut dev = dev.lock().unwrap();
+                        if let AnyDevice::Streaming(d) = &mut *dev {
+                            handle_in_transfer(d, &buffer[..]);
+                        }
+                    }
+                    // DISABLE_SELF_STOP in the C++: always resubmit; completion
+                    // pauses capture and aborts this task.
+                    let mut b = buffer;
+                    b.clear();
+                    b.set_requested_len(isize);
+                    ep_in.submit(b);
                 }
-                // DISABLE_SELF_STOP in the C++: always resubmit; completion
-                // pauses capture and aborts this task.
-                let mut b = buffer;
-                b.clear();
-                b.set_requested_len(isize);
-                ep.submit(b);
             }
-        }));
-    }
+        };
 
-    {
-        let self_ref = self_ref.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut ep = ep_out;
+        let out_loop = async move {
             for _ in 0..NTRANSFERS {
                 let Some(dev) = self_ref.upgrade() else {
                     return;
@@ -601,10 +603,10 @@ pub fn on_start_capture(dev: &mut StreamingDevice) {
                         _ => return,
                     }
                 };
-                ep.submit(Buffer::from(data));
+                ep_out.submit(Buffer::from(data));
             }
             loop {
-                let c = ep.next_complete().await;
+                let c = ep_out.next_complete().await;
                 if c.status.is_err() {
                     eprintln!("CEE OUT transfer error: {:?}", c.status);
                     break;
@@ -620,14 +622,15 @@ pub fn on_start_capture(dev: &mut StreamingDevice) {
                 let mut b = c.buffer;
                 b.clear();
                 b.extend_from_slice(&data);
-                ep.submit(b);
+                ep_out.submit(b);
             }
-        }));
-    }
+        };
 
-    let b = bm(dev);
-    b.interface = Some(interface);
-    b.tasks = tasks;
+        tokio::join!(in_loop, out_loop);
+        drop(interface);
+    });
+
+    bm(dev).task = Some(task);
 }
 
 pub fn on_pause_capture(dev: &mut StreamingDevice) {
@@ -635,10 +638,10 @@ pub fn on_pause_capture(dev: &mut StreamingDevice) {
         let b = bm(dev);
         b.handle
             .control_out(0x40, CMD_CONFIG_CAPTURE, 0, DEVMODE_OFF, &[]);
-        for t in b.tasks.drain(..) {
+        // Keep the handle: the next start waits on it (see on_start_capture).
+        if let Some(t) = &b.task {
             t.abort();
         }
-        b.interface = None;
     }
     dev.capture_o = dev.capture_i;
 }
